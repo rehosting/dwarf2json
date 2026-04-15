@@ -312,6 +312,10 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 	symbolsCb := func(entry *dwarf.Entry, addressSize int) error {
 		switch entry.Tag {
 		case dwarf.TagVariable:
+			// The appearance of a variable means we are in the function body.
+			// Stop collecting formal parameters for the outer function.
+			currentFuncName = ""
+
 			name, _ := entry.Val(dwarf.AttrName).(string)
 			typOff, _ := entry.Val(dwarf.AttrType).(dwarf.Offset)
 			loc := entry.AttrField(dwarf.AttrLocation)
@@ -346,6 +350,8 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 			doc.Symbols[name] = sym
 		// 1. Process the Function (Subprogram)
 		case dwarf.TagSubprogram:
+			// Reset the state so parameters from skipped subprograms don't leak
+			currentFuncName = ""
 			name, _ := entry.Val(dwarf.AttrName).(string)
 			if name == "" {
 				break
@@ -365,11 +371,6 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 			}
 
 			currentFuncName = name // Save state so we know where to attach parameters
-
-			// Get memory address
-			if lowpc, ok := entry.Val(dwarf.AttrLowpc).(uint64); ok {
-				address = lowpc
-			}
 
 			fn := &vtypeFunction{
 				Address:    address,
@@ -414,6 +415,12 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 				Name: paramName,
 				Type: paramType,
 			})
+			
+		// 3. Halt parameter collection on scopes and inline functions
+		case dwarf.TagLexDwarfBlock, dwarf.TagInlinedSubroutine:
+			// We have entered a sub-scope or an inline function call.
+			// Stop collecting formal parameters for the outer function.
+			currentFuncName = ""
 		}
 		return nil
 
