@@ -1,10 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -14,6 +16,9 @@ func compile(t *testing.T, source string, command ...string) string {
 	t.Helper()
 	if _, err := exec.LookPath(command[0]); err != nil {
 		t.Skipf("%s not found", command[0])
+	}
+	if command[0] == "clang" && command[len(command)-1] == "-gdwarf-5" && goMinorVersion() < 26 {
+		t.Skip("debug/dwarf misreads the strings in clang's DWARF 5 before Go 1.26")
 	}
 	dir := t.TempDir()
 	src, obj := filepath.Join(dir, "t.c"), filepath.Join(dir, "t.o")
@@ -25,6 +30,15 @@ func compile(t *testing.T, source string, command ...string) string {
 		t.Skipf("%v cannot build the test: %s", command, out)
 	}
 	return obj
+}
+
+// goMinorVersion returns the x in Go 1.x, or a large number for unreleased versions.
+func goMinorVersion() int {
+	minor := 0
+	if _, err := fmt.Sscanf(runtime.Version(), "go1.%d", &minor); err != nil {
+		return 1000
+	}
+	return minor
 }
 
 // isf compiles C source and returns the ISF of the object file.
@@ -288,5 +302,14 @@ func TestBaseTypeOfEnumWithoutType(t *testing.T) {
 		if got := doc.enumBase(nil, et, 0); got != c.want {
 			t.Errorf("%+v: got %q", c, got)
 		}
+	}
+}
+
+// The names come from .debug_str_offsets, which Go read wrongly before 1.26.
+func TestNamesInClangDwarf5(t *testing.T) {
+	doc := isf(t, "struct named { int a; char b; } v;", compilers["clang-dwarf5"]...)
+	st := doc.UserTypes["named"]
+	if st == nil || len(st.Fields) != 2 {
+		t.Errorf("struct named is wrong or missing: %+v", doc.UserTypes)
 	}
 }
