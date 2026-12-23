@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -223,6 +224,29 @@ func TestChooseByTheSymbolTable(t *testing.T) {
 		fn := &function{name: c.name, symbol: c.name, inlined: c.inlined}
 		if address, rank := syms.choose(fn, c.starts); address != c.address || rank != c.rank {
 			t.Errorf("%+v: got %#x, rank %d", c, address, rank)
+		}
+	}
+}
+
+// The symbol table has static locals under another name (counter.0), so their
+// address comes from the DWARF.
+func TestAddressOfStaticLocal(t *testing.T) {
+	for _, name := range []string{"clang-dwarf4", "mips-big", "powerpc64-big"} {
+		doc := isf(t, `
+			int first = 1;
+			int count(void) { static int counter = 5; return counter++; }
+		`, compilers[name]...)
+		var want *vtypeSymbol
+		for symbol, sym := range doc.Symbols {
+			if symbol != "counter" && strings.Contains(symbol, "counter") {
+				want = sym
+			}
+		}
+		if want == nil || want.Address == 0 {
+			t.Fatal("cannot tell where counter is")
+		}
+		if got := address(t, doc, "counter"); got != want.Address {
+			t.Errorf("%s: counter is at %#x, want %#x", name, got, want.Address)
 		}
 	}
 }

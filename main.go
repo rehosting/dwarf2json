@@ -313,6 +313,11 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract,
 
 	doc.BaseTypes["void"] = &vtypeBaseType{Size: 0, Signed: false, Kind: "void", Endian: endian}
 
+	var byteOrder binary.ByteOrder = binary.LittleEndian
+	if endian == "big" {
+		byteOrder = binary.BigEndian
+	}
+
 	// A second reader, for looking at entries other than the one being visited
 	dies := data.Reader()
 
@@ -338,7 +343,7 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract,
 			if loc == nil {
 				address = 0
 			} else {
-				address = locationToUint64(loc, addressSize)
+				address = locationToUint64(loc, addressSize, byteOrder)
 			}
 			sym := &vtypeSymbol{Address: address}
 			genericType, err := data.Type(typOff)
@@ -772,7 +777,7 @@ func parameters(data *dwarf.Data, dies *dwarf.Reader, off dwarf.Offset) ([]vtype
 
 // This is a very dumbed-down dwarf expression evaluator.
 // For now we only support addresses...
-func computeDwarfExpression(buf []byte, addressSize int) (uint64, error) {
+func computeDwarfExpression(buf []byte, addressSize int, byteOrder binary.ByteOrder) (uint64, error) {
 	if len(buf) < 5 {
 		return 0, fmt.Errorf("not enough data to compute expression (%d bytes)", len(buf))
 	}
@@ -787,10 +792,10 @@ func computeDwarfExpression(buf []byte, addressSize int) (uint64, error) {
 	if addressSize == 4 {
 		var retval32 uint32
 
-		err = binary.Read(reader, binary.LittleEndian, &retval32)
+		err = binary.Read(reader, byteOrder, &retval32)
 		retval = uint64(retval32)
 	} else {
-		err = binary.Read(reader, binary.LittleEndian, &retval)
+		err = binary.Read(reader, byteOrder, &retval)
 	}
 
 	if err != nil {
@@ -800,7 +805,7 @@ func computeDwarfExpression(buf []byte, addressSize int) (uint64, error) {
 	return retval, nil
 }
 
-func locationToUint64(loc *dwarf.Field, addressSize int) uint64 {
+func locationToUint64(loc *dwarf.Field, addressSize int, byteOrder binary.ByteOrder) uint64 {
 	var result uint64
 
 	switch loc.Class {
@@ -813,7 +818,7 @@ func locationToUint64(loc *dwarf.Field, addressSize int) uint64 {
 	// case dwarf.ClassLocListPtr:
 	//     fmt.Printf("loclistptr: 0x%x\n", loc.Val.(int64))
 	case dwarf.ClassExprLoc:
-		val, err := computeDwarfExpression(loc.Val.([]byte), addressSize)
+		val, err := computeDwarfExpression(loc.Val.([]byte), addressSize, byteOrder)
 		if err == nil {
 			result = val
 		} else {
