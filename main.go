@@ -318,6 +318,9 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract,
 		byteOrder = binary.BigEndian
 	}
 
+	// The enums found, and the offset of the type each one refers to, or 0
+	enumTypes := make(map[*vtypeEnum]dwarf.Offset)
+
 	// A second reader, for looking at entries other than the one being visited
 	dies := data.Reader()
 
@@ -431,7 +434,7 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract,
 			et :=
 				&vtypeEnum{
 					Size:      enumType.ByteSize,
-					Base:      "void", // replaced below, if match found
+					Base:      "void", // replaced at the end, if match found
 					Constants: make(map[string]int64, 0),
 				}
 
@@ -439,29 +442,12 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract,
 				et.Size = 0
 			}
 
-			enumSigned := false
 			for _, v := range enumType.Val {
 				et.Constants[v.Name] = v.Val
-				if v.Val < 0 {
-					enumSigned = true
-				}
 			}
 
-			// Sort keys to make map enum type selection deterministic
-			keys := make([]string, 0, len(doc.BaseTypes))
-			for k := range doc.BaseTypes {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			// Now match type using sorted keys
-			for _, baseName := range keys {
-				baseType := doc.BaseTypes[baseName]
-				if baseType.Kind == "int" && baseType.Size == enumType.ByteSize && baseType.Signed == enumSigned {
-					et.Base = baseName
-					break
-				}
-			}
-
+			// The base type may come later in the DWARF
+			enumTypes[et], _ = entry.Val(dwarf.AttrType).(dwarf.Offset)
 			doc.Enums[enumName(enumType)] = et
 		case dwarf.TagPointerType:
 			if _, present := doc.BaseTypes["pointer"]; !present {
@@ -560,7 +546,53 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract,
 			}
 		}
 	}
+
+	for _, et := range doc.Enums {
+		if off, ok := enumTypes[et]; ok {
+			et.Base = doc.enumBase(data, et, off)
+		}
+	}
 	return nil
+}
+
+// enumBase returns the name of the integer type that an enum is stored as, or
+// "void" if there is none. off is the type in its DWARF entry, or 0: older
+// compilers leave it out, and then any type of the same size and sign will do.
+func (doc *vtypeJson) enumBase(data *dwarf.Data, et *vtypeEnum, off dwarf.Offset) string {
+	if off != 0 {
+		if genericType, err := data.Type(off); err == nil {
+			if t := typeName(genericType); t["kind"] == "base" {
+				name, _ := t["name"].(string)
+				if baseType := doc.BaseTypes[name]; baseType != nil && baseType.Size == et.Size {
+					return name
+				}
+			}
+		}
+	}
+
+	signed := false
+	for _, value := range et.Constants {
+		if value < 0 {
+			signed = true
+		}
+	}
+
+	// Sort the names to make the choice deterministic
+	names := make([]string, 0, len(doc.BaseTypes))
+	for name := range doc.BaseTypes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	// One-byte integers are of kind "char"
+	for _, kind := range []string{"int", "char"} {
+		for _, name := range names {
+			baseType := doc.BaseTypes[name]
+			if name != "pointer" && baseType.Kind == kind && baseType.Size == et.Size && baseType.Signed == signed {
+				return name
+			}
+		}
+	}
+	return "void"
 }
 
 // functionSymbols holds the functions in an ELF symbol table, by name.

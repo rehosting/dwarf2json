@@ -250,3 +250,43 @@ func TestAddressOfStaticLocal(t *testing.T) {
 		}
 	}
 }
+
+func TestBaseTypeOfEnums(t *testing.T) {
+	forEachCompiler(t, func(t *testing.T, command []string) {
+		// The enums come before any variable that uses the integer types.
+		doc := isf(t, `
+			enum __attribute__((packed)) small { SA, SB = 200 } s = SB;
+			enum __attribute__((packed)) small_signed { TA = -1, TB } ts = TA;
+			enum plain { PA, PB } p = PB;
+			unsigned int u = 1; int i = 1; unsigned char uc = 1; signed char sc = 1;
+		`, command...)
+		for name, want := range map[string]struct {
+			size   int64
+			signed bool
+		}{"small": {1, false}, "small_signed": {1, true}, "plain": {4, false}} {
+			enum := doc.Enums[name]
+			base := doc.BaseTypes[enum.Base]
+			if base == nil || base.Size != want.size || base.Signed != want.signed || enum.Size != want.size {
+				t.Errorf("%s: base type %q (%+v), size %d", name, enum.Base, base, enum.Size)
+			}
+		}
+	})
+}
+
+func TestBaseTypeOfEnumWithoutType(t *testing.T) {
+	doc := newVtypeJson()
+	doc.BaseTypes["pointer"] = &vtypeBaseType{Size: 4, Kind: "int"}
+	doc.BaseTypes["unsigned int"] = &vtypeBaseType{Size: 4, Kind: "int"}
+	doc.BaseTypes["unsigned char"] = &vtypeBaseType{Size: 1, Kind: "char"}
+	doc.BaseTypes["signed char"] = &vtypeBaseType{Size: 1, Kind: "char", Signed: true}
+	for _, c := range []struct {
+		size  int64
+		value int64
+		want  string
+	}{{4, 1, "unsigned int"}, {1, 1, "unsigned char"}, {1, -1, "signed char"}, {2, 1, "void"}} {
+		et := &vtypeEnum{Size: c.size, Constants: map[string]int64{"A": c.value}}
+		if got := doc.enumBase(nil, et, 0); got != c.want {
+			t.Errorf("%+v: got %q", c, got)
+		}
+	}
+}
