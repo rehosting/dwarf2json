@@ -198,6 +198,8 @@ func newVtypeJson() *vtypeJson {
 		Symbols:   make(map[string]*vtypeSymbol),
 		Functions: make(map[string]*vtypeFunction),
 		Typedefs:  make(map[string]map[string]interface{}),
+
+		functionRanks: make(map[string]functionRank),
 	}
 }
 
@@ -209,6 +211,9 @@ type vtypeJson struct {
 	Symbols   map[string]*vtypeSymbol   `json:"symbols"`
 	Functions map[string]*vtypeFunction `json:"functions"`
 	Typedefs  map[string]map[string]interface{} `json:"typedefs"`
+
+	// How well each entry of Functions matches the symbol table
+	functionRanks map[string]functionRank
 }
 
 func (doc *vtypeJson) addStruct(structType *dwarf.StructType, name, endian string, off dwarf.Offset) error {
@@ -302,7 +307,9 @@ func (doc *vtypeJson) addStruct(structType *dwarf.StructType, name, endian strin
 	return nil
 }
 
-func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract) error {
+// addDwarf adds the types and symbols in the DWARF data. funcSyms holds the
+// functions in the symbol table, or is nil if that is not known.
+func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract, funcSyms functionSymbols) error {
 
 	doc.BaseTypes["void"] = &vtypeBaseType{Size: 0, Signed: false, Kind: "void", Endian: endian}
 
@@ -345,45 +352,45 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 			}
 			doc.Symbols[name] = sym
 		case dwarf.TagSubprogram:
-			name, _ := entry.Val(dwarf.AttrName).(string)
-			if name == "" {
-				break
-			}
 			// Is this explicitly marked as just a declaration?
 			if isDecl, ok := entry.Val(dwarf.AttrDeclaration).(bool); ok && isDecl {
 				break // Skip it, it's an external prototype (like printf)
 			}
 
-			// Does it actually have a memory address in this binary?
-			var address uint64
-			if lowpc, ok := entry.Val(dwarf.AttrLowpc).(uint64); ok {
-				address = lowpc
-			} else {
-				// If it has no starting address, it's not implemented here
+			// A function without an address is not implemented here. That
+			// includes the abstract entry of an inlined function; if it was
+			// also compiled on its own, another entry gives its address.
+			starts := startAddresses(data, entry)
+			if len(starts) == 0 {
 				break
 			}
 
-			params, err := parameters(data, dies, entry.Offset)
+			fn, err := describeFunction(data, dies, entry)
 			if err != nil {
-				return fmt.Errorf("could not read the parameters of %s: %s", name, err)
+				return fmt.Errorf("could not read the function at offset %#x: %s", entry.Offset, err)
 			}
-			fn := &vtypeFunction{
-				Address:    address,
-				Parameters: params,
+			if fn.name == "" {
+				break
 			}
 
-			// Get return type
-			if typOff, ok := entry.Val(dwarf.AttrType).(dwarf.Offset); ok {
-				genericType, err := data.Type(typOff)
-				if err == nil {
-					fn.ReturnType = typeName(genericType)
+			address, rank := funcSyms.choose(fn, starts)
+			if rank == rankNone || rank < doc.functionRanks[fn.name] {
+				break
+			}
+			doc.functionRanks[fn.name] = rank
+
+			returnType := map[string]interface{}{"kind": "base", "name": "void"}
+			if fn.returnType != 0 {
+				returnType = nil
+				if genericType, err := data.Type(fn.returnType); err == nil {
+					returnType = typeName(genericType)
 				}
-			} else {
-				// If no type is specified, it returns void
-				fn.ReturnType = map[string]interface{}{"kind": "base", "name": "void"}
 			}
-
-			doc.Functions[name] = fn
+			doc.Functions[fn.name] = &vtypeFunction{
+				Address:    address,
+				ReturnType: returnType,
+				Parameters: fn.parameters,
+			}
 		}
 		return nil
 
@@ -549,6 +556,181 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 		}
 	}
 	return nil
+}
+
+// functionSymbols holds the functions in an ELF symbol table, by name.
+type functionSymbols map[string][]functionSymbol
+
+type functionSymbol struct {
+	address uint64
+	global  bool
+	// The symbol points to a function descriptor, not to the code
+	descriptor bool
+}
+
+func newFunctionSymbols(elfFile *elf.File) functionSymbols {
+	elfsymbols, err := elfFile.Symbols()
+	if err != nil {
+		return nil
+	}
+
+	// These targets mark the instruction set in the lowest bit of the address
+	var mask uint64 = ^uint64(0)
+	if elfFile.Machine == elf.EM_ARM || elfFile.Machine == elf.EM_MIPS {
+		mask = ^uint64(1)
+	}
+
+	result := make(functionSymbols)
+	for _, sym := range elfsymbols {
+		if elf.ST_TYPE(sym.Info) != elf.STT_FUNC || sym.Section == elf.SHN_UNDEF {
+			continue
+		}
+		descriptor := false
+		if elfFile.Machine == elf.EM_PPC64 && int(sym.Section) < len(elfFile.Sections) {
+			descriptor = elfFile.Sections[sym.Section].Name == ".opd"
+		}
+		result[sym.Name] = append(result[sym.Name], functionSymbol{
+			address:    sym.Value & mask,
+			global:     elf.ST_BIND(sym.Info) != elf.STB_LOCAL,
+			descriptor: descriptor,
+		})
+	}
+	return result
+}
+
+// functionRank says how sure we are that a DWARF entry describes the function
+// that its name refers to. Static functions can share a name with others, and
+// compilers make changed copies of a function (foo.isra.0, foo.part.0) whose
+// DWARF entries carry the name of the original.
+type functionRank int
+
+const (
+	rankNone       functionRank = iota // a changed copy: do not use
+	rankUnverified                     // no such symbol at this address
+	rankInlined                        // a static function that is also inlined somewhere
+	rankStatic                         // a static function
+	rankGlobal                         // the global function of this name
+)
+
+// choose returns which of the possible start addresses of a function to use.
+func (syms functionSymbols) choose(fn *function, starts []uint64) (uint64, functionRank) {
+	if syms == nil {
+		// Nothing to compare with. Prefer entries that have a name of their own.
+		if fn.inlined {
+			return starts[0], rankUnverified
+		}
+		return starts[0], rankStatic
+	}
+
+	address, rank := starts[0], rankUnverified
+	if fn.inlined {
+		rank = rankNone
+	}
+	for _, sym := range syms[fn.symbol] {
+		for _, start := range starts {
+			if sym.address != start && !sym.descriptor {
+				continue
+			}
+			found := rankStatic
+			if sym.global {
+				found = rankGlobal
+			} else if fn.inlined {
+				found = rankInlined
+			}
+			if found > rank {
+				address, rank = start, found
+			}
+		}
+	}
+	return address, rank
+}
+
+// startAddresses returns where the code of a subprogram may start. A function
+// that is split in hot and cold parts has several candidates.
+func startAddresses(data *dwarf.Data, entry *dwarf.Entry) []uint64 {
+	if low, ok := entry.Val(dwarf.AttrLowpc).(uint64); ok {
+		return []uint64{low}
+	}
+	if entry.Val(dwarf.AttrRanges) == nil {
+		return nil
+	}
+
+	starts := []uint64{}
+	if pc, ok := entry.Val(dwarf.AttrEntrypc).(uint64); ok {
+		starts = append(starts, pc)
+	}
+	ranges, err := data.Ranges(entry)
+	if err != nil {
+		return starts
+	}
+	for _, r := range ranges {
+		starts = append(starts, r[0])
+	}
+	return starts
+}
+
+// function is what the DWARF says about a subprogram.
+type function struct {
+	name       string
+	symbol     string       // its name in the symbol table
+	returnType dwarf.Offset // 0 for void
+	parameters []vtypeParameter
+	inlined    bool // there is an abstract entry for inlined copies
+}
+
+// describeFunction collects the attributes of a subprogram. When a function is
+// inlined somewhere, its name, types and parameters are in an abstract entry
+// that the entry with the address refers to (DW_AT_abstract_origin). When it
+// was declared earlier, some of them are only in the declaration
+// (DW_AT_specification).
+func describeFunction(data *dwarf.Data, dies *dwarf.Reader, entry *dwarf.Entry) (*function, error) {
+	fn := &function{}
+	linkageName := ""
+
+	for hops := 0; entry != nil && hops < 8; hops++ {
+		if fn.name == "" {
+			fn.name, _ = entry.Val(dwarf.AttrName).(string)
+		}
+		if linkageName == "" {
+			linkageName, _ = entry.Val(dwarf.AttrLinkageName).(string)
+		}
+		if fn.returnType == 0 {
+			fn.returnType, _ = entry.Val(dwarf.AttrType).(dwarf.Offset)
+		}
+
+		next, abstract := entry.Val(dwarf.AttrAbstractOrigin).(dwarf.Offset)
+		if abstract {
+			// The parameters here only refer to those of the abstract entry
+			fn.inlined = true
+		} else {
+			if len(fn.parameters) == 0 {
+				params, err := parameters(data, dies, entry.Offset)
+				if err != nil {
+					return nil, err
+				}
+				fn.parameters = params
+			}
+			var declared bool
+			if next, declared = entry.Val(dwarf.AttrSpecification).(dwarf.Offset); !declared {
+				break
+			}
+		}
+
+		var err error
+		dies.Seek(next)
+		if entry, err = dies.Next(); err != nil {
+			return nil, err
+		}
+	}
+
+	fn.symbol = fn.name
+	if linkageName != "" {
+		fn.symbol = linkageName
+	}
+	if fn.parameters == nil {
+		fn.parameters = make([]vtypeParameter, 0)
+	}
+	return fn, nil
 }
 
 // parameters returns the parameters of the subprogram entry at off. Only its
@@ -994,7 +1176,7 @@ func generateMac(files FilesToProcess, fatArch string) (*vtypeJson, error) {
 				return nil, fmt.Errorf("could not get DWARF from %s: %v", f.FilePath, err)
 			}
 
-			if err = doc.addDwarf(data, endian, extract); err != nil {
+			if err = doc.addDwarf(data, endian, extract, nil); err != nil {
 				return nil, fmt.Errorf("error processing DWARF: %v", err)
 			}
 
@@ -1212,7 +1394,11 @@ func generateLinux(files FilesToProcess) (*vtypeJson, error) {
 				return nil, fmt.Errorf("could not get DWARF from %s: %v", f.FilePath, err)
 			}
 
-			if err = doc.addDwarf(data, endian, extract); err != nil {
+			var funcSyms functionSymbols
+			if extract&DwarfSymbols != 0 {
+				funcSyms = newFunctionSymbols(elfFile)
+			}
+			if err = doc.addDwarf(data, endian, extract, funcSyms); err != nil {
 				return nil, fmt.Errorf("error processing DWARF: %v", err)
 			}
 

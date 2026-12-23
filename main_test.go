@@ -49,9 +49,18 @@ func signature(doc *vtypeJson, name string) []string {
 	result := []string{}
 	for _, p := range fn.Parameters {
 		typ, _ := p.Type["name"].(string)
+		if gccName, ok := gccNames[typ]; ok {
+			typ = gccName
+		}
 		result = append(result, p.Name+" "+typ)
 	}
 	return result
+}
+
+// How GCC spells the types that clang spells differently.
+var gccNames = map[string]string{
+	"short": "short int", "long": "long int", "long long": "long long int",
+	"unsigned long": "long unsigned int",
 }
 
 func expectSignature(t *testing.T, doc *vtypeJson, name string, want ...string) {
@@ -71,7 +80,7 @@ var compilers = map[string][]string{
 	"clang-dwarf4":   {"clang", "-O2", "-g", "-gdwarf-4"},
 	"clang-dwarf5":   {"clang", "-O2", "-g", "-gdwarf-5"},
 	"mips-big":       {"clang", "--target=mips-linux-gnu", "-O2", "-g", "-gdwarf-4"},
-	"powerpc64-big":  {"clang", "--target=powerpc64-linux-gnu", "-O2", "-g", "-gdwarf-4"},
+	"powerpc64-big":  {"clang", "--target=powerpc64-linux-gnu", "-mabi=elfv2", "-O2", "-g", "-gdwarf-4"},
 	"mipsel-dwarf5":  {"clang", "--target=mipsel-linux-gnu", "-O2", "-g", "-gdwarf-5"},
 	"aarch64-dwarf5": {"clang", "--target=aarch64-linux-gnu", "-O2", "-g", "-gdwarf-5"},
 }
@@ -92,4 +101,128 @@ func TestParametersOfNestedFunctionTypes(t *testing.T) {
 		expectSignature(t, doc, "none")
 		expectSignature(t, doc, "one", "a int")
 	})
+}
+
+// address returns the address of a function in the ELF symbol table.
+func address(t *testing.T, doc *vtypeJson, name string) uint64 {
+	t.Helper()
+	if doc.Symbols[name] == nil {
+		t.Fatalf("no symbol %s", name)
+	}
+	return doc.Symbols[name].Address
+}
+
+func TestFunctionThatIsAlsoInlined(t *testing.T) {
+	forEachCompiler(t, func(t *testing.T, command []string) {
+		doc := isf(t, `
+			struct file;
+			extern int g(int);
+			int pad(int x) { return g(x); }
+			long read_at(struct file *f, long long pos, char *to, unsigned long n) { return g(pos + n); }
+			int caller(int x) { return read_at(0, x, 0, 3) + 1; }
+		`, command...)
+		expectSignature(t, doc, "read_at", "f ", "pos long long int", "to ", "n long unsigned int")
+		fn := doc.Functions["read_at"]
+		if fn == nil {
+			return
+		}
+		if name := fn.ReturnType["name"]; name != "long int" && name != "long" {
+			t.Errorf("read_at returns %v", fn.ReturnType)
+		}
+		if want := address(t, doc, "read_at"); fn.Address != want {
+			t.Errorf("read_at is at %#x, want %#x", fn.Address, want)
+		}
+	})
+}
+
+func TestStaticFunctionThatIsAlsoInlined(t *testing.T) {
+	forEachCompiler(t, func(t *testing.T, command []string) {
+		doc := isf(t, `
+			extern int g(int);
+			static inline int helper(int a, short b) { return g(a + b); }
+			int caller(int x) { return helper(x, 3); }
+			int (*pointer)(int, short) = helper;
+		`, command...)
+		if doc.Symbols["helper"] == nil {
+			t.Skip("helper was not compiled on its own")
+		}
+		expectSignature(t, doc, "helper", "a int", "b short int")
+	})
+}
+
+// A compiler may drop or replace parameters of a static function. The result
+// has another name in the symbol table, but not in the DWARF.
+func TestChangedCopyIsLeftOut(t *testing.T) {
+	doc := isf(t, `
+		extern int g(int);
+		static __attribute__((noinline)) int sum(int *p, int n) { return g(*p + n) + g(n); }
+		int one(int x) { return sum(&x, 7); }
+		int two(int x) { return sum(&x, 7) + 1; }
+	`, "gcc", "-O2", "-g", "-gdwarf-4")
+	if doc.Symbols["sum"] != nil {
+		t.Skip("this compiler did not change the function")
+	}
+	if got := signature(doc, "sum"); got != nil {
+		t.Errorf("sum exists only as a changed copy, but has parameters %q", got)
+	}
+}
+
+func TestFunctionInTwoParts(t *testing.T) {
+	for _, version := range []string{"-gdwarf-4", "-gdwarf-5"} {
+		doc := isf(t, `
+			extern int g(int);
+			extern void abort(void);
+			int first(int x) { return g(x) + 1; }
+			int split(int *a, long b) { if (!a) abort(); return g(*a) + 1; }
+		`, "gcc", "-O2", "-g", version)
+		if doc.Symbols["split.cold"] == nil {
+			t.Skip("this compiler did not split the function")
+		}
+		expectSignature(t, doc, "split", "a ", "b long int")
+		if fn := doc.Functions["split"]; fn != nil && fn.Address != address(t, doc, "split") {
+			t.Errorf("split is at %#x, want %#x", fn.Address, address(t, doc, "split"))
+		}
+	}
+}
+
+func TestFunctionDeclaredEarlier(t *testing.T) {
+	for _, compiler := range []string{"g++", "clang++"} {
+		t.Run(compiler, func(t *testing.T) {
+			doc := isf(t, `
+				namespace n { long declared(int a, char b); }
+				long n::declared(int a, char b) { return a + b; }
+			`, compiler, "-x", "c++", "-O2", "-g", "-gdwarf-4")
+			expectSignature(t, doc, "declared", "a int", "b char")
+		})
+	}
+}
+
+// A global function must not lose its entry to a static one of the same name.
+func TestChooseByTheSymbolTable(t *testing.T) {
+	syms := functionSymbols{
+		"f": {{address: 0x100, global: true}, {address: 0x200}},
+		"d": {{address: 0x900, global: true, descriptor: true}},
+	}
+	for _, c := range []struct {
+		name    string
+		inlined bool
+		starts  []uint64
+		address uint64
+		rank    functionRank
+	}{
+		{"f", false, []uint64{0x100}, 0x100, rankGlobal},
+		{"f", true, []uint64{0x100}, 0x100, rankGlobal},
+		{"f", false, []uint64{0x200}, 0x200, rankStatic},
+		{"f", true, []uint64{0x200}, 0x200, rankInlined},
+		{"f", false, []uint64{0x300}, 0x300, rankUnverified},
+		{"f", true, []uint64{0x300}, 0x300, rankNone},
+		{"f", true, []uint64{0x40, 0x100}, 0x100, rankGlobal},
+		{"missing", true, []uint64{0x100}, 0x100, rankNone},
+		{"d", true, []uint64{0x100}, 0x100, rankGlobal},
+	} {
+		fn := &function{name: c.name, symbol: c.name, inlined: c.inlined}
+		if address, rank := syms.choose(fn, c.starts); address != c.address || rank != c.rank {
+			t.Errorf("%+v: got %#x, rank %d", c, address, rank)
+		}
+	}
 }
