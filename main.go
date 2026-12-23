@@ -306,16 +306,12 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 
 	doc.BaseTypes["void"] = &vtypeBaseType{Size: 0, Signed: false, Kind: "void", Endian: endian}
 
-	// Add a tracker for our function scope
-	var currentFuncName string
+	// A second reader, for looking at entries other than the one being visited
+	dies := data.Reader()
 
 	symbolsCb := func(entry *dwarf.Entry, addressSize int) error {
 		switch entry.Tag {
 		case dwarf.TagVariable:
-			// The appearance of a variable means we are in the function body.
-			// Stop collecting formal parameters for the outer function.
-			currentFuncName = ""
-
 			name, _ := entry.Val(dwarf.AttrName).(string)
 			typOff, _ := entry.Val(dwarf.AttrType).(dwarf.Offset)
 			loc := entry.AttrField(dwarf.AttrLocation)
@@ -348,10 +344,7 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 				sym.SymbolType = voidType
 			}
 			doc.Symbols[name] = sym
-		// 1. Process the Function (Subprogram)
 		case dwarf.TagSubprogram:
-			// Reset the state so parameters from skipped subprograms don't leak
-			currentFuncName = ""
 			name, _ := entry.Val(dwarf.AttrName).(string)
 			if name == "" {
 				break
@@ -367,14 +360,16 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 				address = lowpc
 			} else {
 				// If it has no starting address, it's not implemented here
-				break 
+				break
 			}
 
-			currentFuncName = name // Save state so we know where to attach parameters
-
+			params, err := parameters(data, dies, entry.Offset)
+			if err != nil {
+				return fmt.Errorf("could not read the parameters of %s: %s", name, err)
+			}
 			fn := &vtypeFunction{
 				Address:    address,
-				Parameters: make([]vtypeParameter, 0),
+				Parameters: params,
 			}
 
 			// Get return type
@@ -389,38 +384,6 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 			}
 
 			doc.Functions[name] = fn
-
-		// 2. Process the Arguments (Formal Parameters)
-		case dwarf.TagFormalParameter:
-			if currentFuncName == "" {
-				break // We aren't inside a function, skip it
-			}
-			
-			paramName, _ := entry.Val(dwarf.AttrName).(string)
-			if paramName == "" {
-				paramName = "unnamed"
-			}
-
-			paramType := map[string]interface{}{"kind": "base", "name": "void"}
-			if typOff, ok := entry.Val(dwarf.AttrType).(dwarf.Offset); ok {
-				genericType, err := data.Type(typOff)
-				if err == nil && genericType != nil {
-					paramType = typeName(genericType)
-				}
-			}
-
-			// Append parameter to the current function
-			fn := doc.Functions[currentFuncName]
-			fn.Parameters = append(fn.Parameters, vtypeParameter{
-				Name: paramName,
-				Type: paramType,
-			})
-			
-		// 3. Halt parameter collection on scopes and inline functions
-		case dwarf.TagLexDwarfBlock, dwarf.TagInlinedSubroutine:
-			// We have entered a sub-scope or an inline function call.
-			// Stop collecting formal parameters for the outer function.
-			currentFuncName = ""
 		}
 		return nil
 
@@ -586,6 +549,43 @@ func (doc *vtypeJson) addDwarf(data *dwarf.Data, endian string, extract Extract)
 		}
 	}
 	return nil
+}
+
+// parameters returns the parameters of the subprogram entry at off. Only its
+// direct children count: the parameters of a function type or an inlined call
+// inside the function have the same tag.
+func parameters(data *dwarf.Data, dies *dwarf.Reader, off dwarf.Offset) ([]vtypeParameter, error) {
+	params := make([]vtypeParameter, 0)
+
+	dies.Seek(off)
+	fn, err := dies.Next()
+	if err != nil || fn == nil || !fn.Children {
+		return params, err
+	}
+	for {
+		child, err := dies.Next()
+		if err != nil || child == nil {
+			return params, err
+		}
+		switch child.Tag {
+		case 0, dwarf.TagVariable, dwarf.TagLexDwarfBlock, dwarf.TagInlinedSubroutine:
+			// The end of the children, or the start of the function's body
+			return params, nil
+		case dwarf.TagFormalParameter:
+			name, _ := child.Val(dwarf.AttrName).(string)
+			if name == "" {
+				name = "unnamed"
+			}
+			paramType := map[string]interface{}{"kind": "base", "name": "void"}
+			if typOff, ok := child.Val(dwarf.AttrType).(dwarf.Offset); ok {
+				if genericType, err := data.Type(typOff); err == nil && genericType != nil {
+					paramType = typeName(genericType)
+				}
+			}
+			params = append(params, vtypeParameter{Name: name, Type: paramType})
+		}
+		dies.SkipChildren()
+	}
 }
 
 // This is a very dumbed-down dwarf expression evaluator.
