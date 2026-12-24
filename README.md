@@ -14,7 +14,7 @@ analysis.
 
 [![build](https://github.com/volatilityfoundation/dwarf2json/workflows/build/badge.svg)](https://github.com/volatilityfoundation/dwarf2json/actions?query=workflow%3Abuild)
 
-To build (Go 1.18+ required):
+To build (Go 1.18+ required, Go 1.26+ for DWARF 5 from clang):
 ```
   $ go build
 ```
